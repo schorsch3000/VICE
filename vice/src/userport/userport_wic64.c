@@ -107,6 +107,9 @@ static int wic64_set_default_server(const char *val, void *p);
 static int wic64_set_macaddress(const char *val, void *p);
 static int wic64_set_ipaddress(const char *val, void *p);
 static int wic64_set_sectoken(const char *val, void *p);
+static int wic64_set_authkey(const char *val, void *p);
+static int wic64_set_authhost(const char *val, void *p);
+static int wic64_set_authuser(int val, void *param);
 static int wic64_set_timezone(int val, void *param);
 static int wic64_set_dhcp(int val, void *param);
 static int wic64_set_logenabled(int val, void *param);
@@ -184,6 +187,9 @@ static int wic64_remote_timeout; /* used for resource */
 static int remote_to = WIC64_DEFAULT_REMOTE_TIMEOUT;
 static uint8_t wic64_remote_timeout_triggered = 0;
 static char *wic64_sec_token = NULL;
+static char *wic64_auth_key = NULL;
+static char *wic64_auth_host = NULL;
+static int wic64_auth_user = 0;
 static int current_tz = 2; /* WIC64Timezone */
 static int current_dhcp = 1; /* WIC64DHCP */
 static int wic64_logenabled = 0;
@@ -324,6 +330,10 @@ static const resource_string_t wic64_resources[] =
       (char **) &wic64_internal_ip, wic64_set_ipaddress, NULL },
     { "WIC64SecToken", SECTOKEN_INVALID, (resource_event_relevant_t)0, NULL,
       (char **) &wic64_sec_token, wic64_set_sectoken, NULL },
+    { "WIC64AuthKey", "", (resource_event_relevant_t)0, NULL,
+      (char **) &wic64_auth_key, wic64_set_authkey, NULL },
+    { "WIC64AuthHost", "", (resource_event_relevant_t)0, NULL,
+      (char **) &wic64_auth_host, wic64_set_authhost, NULL },
     RESOURCE_STRING_LIST_END,
 };
 
@@ -342,6 +352,8 @@ static const resource_int_t wic64_resources_int[] = {
       &wic64_hexdumplines, wic64_set_hexdumplines, NULL },
     { "WIC64RemoteTimeout", WIC64_DEFAULT_REMOTE_TIMEOUT, RES_EVENT_NO, NULL,
       &wic64_remote_timeout, wic64_set_remote_timeout, NULL },
+    { "WIC64AuthUser", 0, RES_EVENT_NO, NULL,
+      &wic64_auth_user, wic64_set_authuser, NULL },
     RESOURCE_INT_LIST_END
 };
 
@@ -397,6 +409,15 @@ static const cmdline_option_t cmdline_options[] =
     { "-wic64token", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
       NULL, NULL, "WIC64SecToken", NULL,
       "<token>", "Specify WiC64 security token" },
+    { "-wic64authkey", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "WIC64AuthKey", NULL,
+      "<key>", "Specify WiC64 auth key (%auth), normally received at the wic64.net login" },
+    { "-wic64authuser", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "WIC64AuthUser", NULL,
+      "<userid>", "Specify WiC64 auth user id (%auth), normally received at the wic64.net login" },
+    { "-wic64authhost", SET_RESOURCE, CMDLINE_ATTRIB_NEED_ARGS,
+      NULL, NULL, "WIC64AuthHost", NULL,
+      "<host>", "Specify the host the WiC64 auth key is pinned to (%auth)" },
     { "-wic64dhcp", SET_RESOURCE, CMDLINE_ATTRIB_NONE,
       NULL, NULL, "WIC64DHCP", (void *)1,
       NULL, "Enable WiC64 DHCP" },
@@ -464,6 +485,7 @@ static const cmdline_option_t cmdline_options[] =
 #define WIC64_CMD_SET_TRANSFER_TIMEOUT 0x2d
 #define WIC64_CMD_SET_REMOTE_TIMEOUT 0x32
 #define WIC64_CMD_IS_HARDWARE 0x31
+#define WIC64_CMD_GET_AUTH 0x33
 
 #define WIC64_CMD_FORCE_TIMEOUT 0xfc
 #define WIC64_CMD_FORCE_ERROR 0xfd
@@ -535,6 +557,415 @@ static CURL *curl = NULL;              /* used for telnet */
 static uint8_t curl_buf[240];          /* this slows down by smaller chunks sent to C64, improves BBSs  */
 static uint8_t *curl_send_buf = NULL;
 static uint16_t curl_send_len;
+
+/* ------------------------------------------------------------------------- */
+/* %auth: host bound user assertions for third party servers, as in firmware
+   2.2.0. wic64.net sends an auth key with the response headers WiC64-Auth-Key
+   and WiC64-Auth-User. The first host sending them gets pinned; after that
+   only the pinned host may replace the key, via HTTPS, or via HTTP if it is a
+   private IPv4 address. A factory reset clears key, user and pin.
+
+   assertion = base64url(version | userid | mac | ts_ms | hmac)
+   hmac = HMAC-SHA256(key, version | userid | mac | ts_ms | host)[0..15] */
+
+#include <sys/time.h>
+
+#define AUTH_VERSION            0x01
+#define AUTH_DATA_SIZE          17
+#define AUTH_HMAC_SIZE          16
+#define AUTH_MAX_HOST_LENGTH    253
+#define AUTH_ASSERTION_LENGTH   44
+#define AUTH_TIME_SYNCHRONIZED_AFTER 1704067200 /* 2024-01-01 */
+
+static char tcp_auth_host[AUTH_MAX_HOST_LENGTH + 1]; /* host of the open TCP connection */
+
+static char *auth_pending_key = NULL;
+static int32_t auth_pending_user;
+static int auth_has_pending_key = 0;
+static int auth_has_pending_user = 0;
+
+typedef struct {
+    uint32_t state[8];
+    uint64_t length;
+    uint8_t block[64];
+    size_t used;
+} auth_sha256_t;
+
+static const uint32_t auth_sha256_k[64] = {
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
+
+#define AUTH_ROR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
+
+static void auth_sha256_transform(auth_sha256_t *c, const uint8_t *b)
+{
+    uint32_t w[64], s[8], t1, t2;
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
+               ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
+    }
+    for (i = 16; i < 64; i++) {
+        w[i] = w[i - 16] + w[i - 7] +
+               (AUTH_ROR(w[i - 15], 7) ^ AUTH_ROR(w[i - 15], 18) ^ (w[i - 15] >> 3)) +
+               (AUTH_ROR(w[i - 2], 17) ^ AUTH_ROR(w[i - 2], 19) ^ (w[i - 2] >> 10));
+    }
+    memcpy(s, c->state, sizeof s);
+    for (i = 0; i < 64; i++) {
+        t1 = s[7] + (AUTH_ROR(s[4], 6) ^ AUTH_ROR(s[4], 11) ^ AUTH_ROR(s[4], 25)) +
+             ((s[4] & s[5]) ^ (~s[4] & s[6])) + auth_sha256_k[i] + w[i];
+        t2 = (AUTH_ROR(s[0], 2) ^ AUTH_ROR(s[0], 13) ^ AUTH_ROR(s[0], 22)) +
+             ((s[0] & s[1]) ^ (s[0] & s[2]) ^ (s[1] & s[2]));
+        s[7] = s[6]; s[6] = s[5]; s[5] = s[4]; s[4] = s[3] + t1;
+        s[3] = s[2]; s[2] = s[1]; s[1] = s[0]; s[0] = t1 + t2;
+    }
+    for (i = 0; i < 8; i++) {
+        c->state[i] += s[i];
+    }
+}
+
+static void auth_sha256_init(auth_sha256_t *c)
+{
+    static const uint32_t h[8] = {
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+    };
+    memcpy(c->state, h, sizeof h);
+    c->length = 0;
+    c->used = 0;
+}
+
+static void auth_sha256_update(auth_sha256_t *c, const uint8_t *data, size_t len)
+{
+    while (len--) {
+        c->block[c->used++] = *data++;
+        c->length += 8;
+        if (c->used == 64) {
+            auth_sha256_transform(c, c->block);
+            c->used = 0;
+        }
+    }
+}
+
+static void auth_sha256_final(auth_sha256_t *c, uint8_t *digest)
+{
+    uint64_t length = c->length;
+    uint8_t pad = 0x80;
+    int i;
+
+    auth_sha256_update(c, &pad, 1);
+    pad = 0;
+    while (c->used != 56) {
+        auth_sha256_update(c, &pad, 1);
+    }
+    for (i = 7; i >= 0; i--) {
+        uint8_t b = (uint8_t)(length >> (i * 8));
+        auth_sha256_update(c, &b, 1);
+    }
+    for (i = 0; i < 32; i++) {
+        digest[i] = (uint8_t)(c->state[i / 4] >> (24 - 8 * (i % 4)));
+    }
+}
+
+static void auth_hmac_sha256(const uint8_t *key, size_t key_len,
+                             const uint8_t *data, size_t data_len,
+                             const uint8_t *host, size_t host_len,
+                             uint8_t *mac)
+{
+    uint8_t k[64], pad[64], inner[32];
+    auth_sha256_t c;
+    int i;
+
+    memset(k, 0, sizeof k);
+    if (key_len > 64) {
+        auth_sha256_init(&c);
+        auth_sha256_update(&c, key, key_len);
+        auth_sha256_final(&c, k);
+    } else {
+        memcpy(k, key, key_len);
+    }
+
+    for (i = 0; i < 64; i++) {
+        pad[i] = k[i] ^ 0x36;
+    }
+    auth_sha256_init(&c);
+    auth_sha256_update(&c, pad, 64);
+    auth_sha256_update(&c, data, data_len);
+    auth_sha256_update(&c, host, host_len);
+    auth_sha256_final(&c, inner);
+
+    for (i = 0; i < 64; i++) {
+        pad[i] = k[i] ^ 0x5c;
+    }
+    auth_sha256_init(&c);
+    auth_sha256_update(&c, pad, 64);
+    auth_sha256_update(&c, inner, 32);
+    auth_sha256_final(&c, mac);
+}
+
+/* lowercase, without trailing dot */
+static int auth_normalize_host(const char *host, size_t length, char *normalized)
+{
+    size_t i;
+
+    if (length > 0 && host[length - 1] == '.') {
+        length--;
+    }
+    if (length == 0 || length > AUTH_MAX_HOST_LENGTH) {
+        return 0;
+    }
+    for (i = 0; i < length; i++) {
+        normalized[i] = (char)tolower((unsigned char)host[i]);
+    }
+    normalized[length] = '\0';
+    return 1;
+}
+
+/* host of an URL: without scheme, userinfo, port, path, query and fragment */
+static int auth_host_from_url(const char *url, char *host)
+{
+    const char *start, *end, *at, *p;
+
+    start = strstr(url, "://");
+    if (start == NULL) {
+        return 0;
+    }
+    start += 3;
+    end = start + strcspn(start, "/?#");
+
+    /* userinfo ends at the last '@' of the authority */
+    at = NULL;
+    for (p = start; p < end; p++) {
+        if (*p == '@') {
+            at = p;
+        }
+    }
+    if (at != NULL) {
+        start = at + 1;
+    }
+
+    if (*start == '[') {
+        /* IPv6 literal, keep the brackets like the firmware does */
+        p = memchr(start, ']', (size_t)(end - start));
+        if (p == NULL) {
+            return 0;
+        }
+        end = p + 1;
+    } else {
+        p = memchr(start, ':', (size_t)(end - start));
+        if (p != NULL) {
+            end = p;
+        }
+    }
+    return auth_normalize_host(start, (size_t)(end - start), host);
+}
+
+static int auth_is_local_address(const char *host)
+{
+    /* strict dotted quad */
+    uint32_t octets[4] = { 0, 0, 0, 0 };
+    int digits = 0;
+    int index = 0;
+    const char *c;
+    uint32_t a, b;
+
+    for (c = host; *c; c++) {
+        if (*c >= '0' && *c <= '9' && digits < 3) {
+            octets[index] = octets[index] * 10 + (uint32_t)(*c - '0');
+            digits++;
+        } else if (*c == '.' && digits > 0 && index < 3) {
+            index++;
+            digits = 0;
+        } else {
+            return 0;
+        }
+    }
+
+    if (index != 3 || digits == 0 ||
+        octets[0] > 255 || octets[1] > 255 || octets[2] > 255 || octets[3] > 255) {
+        return 0;
+    }
+
+    a = octets[0];
+    b = octets[1];
+
+    return a == 10
+        || a == 127
+        || (a == 172 && (b & 0xf0) == 16)
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254);
+}
+
+static int auth_assertion(const char *host, char *assertion, const char **error)
+{
+    static const char b64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    uint8_t data[AUTH_DATA_SIZE + AUTH_HMAC_SIZE];
+    uint8_t hmac[32];
+    unsigned int mac[6];
+    struct timeval now;
+    const char *key;
+    int user_resource;
+    uint32_t user;
+    uint64_t ts;
+    int i, j;
+
+    if (resources_get_string("WIC64AuthKey", &key) < 0 || key == NULL || *key == '\0') {
+        *error = "No auth key, please log in at wic64.net";
+        return 0;
+    }
+    resources_get_int("WIC64AuthUser", &user_resource);
+    user = (uint32_t)user_resource;
+
+    gettimeofday(&now, NULL);
+    if (now.tv_sec < AUTH_TIME_SYNCHRONIZED_AFTER) {
+        *error = "Time not synchronized yet";
+        return 0;
+    }
+    ts = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_usec / 1000;
+
+    if (sscanf(wic64_mac_address, "%02x:%02x:%02x:%02x:%02x:%02x",
+               &mac[0], &mac[1], &mac[2], &mac[3], &mac[4], &mac[5]) != 6) {
+        *error = "Invalid MAC address";
+        return 0;
+    }
+
+    data[0] = AUTH_VERSION;
+    for (i = 0; i < 4; i++) {
+        data[1 + i] = (uint8_t)(user >> (24 - 8 * i));
+    }
+    for (i = 0; i < 6; i++) {
+        data[5 + i] = (uint8_t)mac[i];
+    }
+    for (i = 0; i < 6; i++) {
+        data[11 + i] = (uint8_t)(ts >> (40 - 8 * i));
+    }
+
+    auth_hmac_sha256((const uint8_t *)key, strlen(key),
+                     data, AUTH_DATA_SIZE,
+                     (const uint8_t *)host, strlen(host), hmac);
+    memcpy(data + AUTH_DATA_SIZE, hmac, AUTH_HMAC_SIZE);
+
+    /* base64url, 33 bytes are a multiple of 3, so there is no padding */
+    for (i = 0, j = 0; i < (int)sizeof data; i += 3) {
+        uint32_t v = ((uint32_t)data[i] << 16) | ((uint32_t)data[i + 1] << 8) | data[i + 2];
+        assertion[j++] = b64[(v >> 18) & 0x3f];
+        assertion[j++] = b64[(v >> 12) & 0x3f];
+        assertion[j++] = b64[(v >> 6) & 0x3f];
+        assertion[j++] = b64[v & 0x3f];
+    }
+    assertion[j] = '\0';
+
+    wic64_log(CONS_COL_NO, "Created assertion for user %d and host %s", (int32_t)user, host);
+    return 1;
+}
+
+/* CURLOPT_HEADERFUNCTION, userdata is the easy handle */
+static size_t auth_header_cb(char *buffer, size_t size, size_t nitems, void *userdata)
+{
+    size_t len = size * nitems;
+    char line[1024];
+    char *value, *end;
+    char *url = NULL;
+    char host[AUTH_MAX_HOST_LENGTH + 1];
+    const char *pinned;
+    int https;
+
+    if (len >= sizeof line) {
+        return len;
+    }
+    memcpy(line, buffer, len);
+    line[len] = '\0';
+
+    /* each response (also each redirect) starts with a status line */
+    if (strncmp(line, "HTTP/", 5) == 0) {
+        auth_has_pending_key = 0;
+        auth_has_pending_user = 0;
+        return len;
+    }
+
+    value = strchr(line, ':');
+    if (value == NULL) {
+        return len;
+    }
+    *value++ = '\0';
+    while (*value == ' ' || *value == '\t') {
+        value++;
+    }
+    end = value + strlen(value);
+    while (end > value && (end[-1] == '\r' || end[-1] == '\n' ||
+                           end[-1] == ' ' || end[-1] == '\t')) {
+        *--end = '\0';
+    }
+
+    /* WiC64-Auth-Key: <key> */
+    if (util_strcasecmp(line, "WiC64-Auth-Key") == 0) {
+        util_string_set(&auth_pending_key, value);
+        auth_has_pending_key = *value != '\0';
+    }
+    /* WiC64-Auth-User: <userid> */
+    else if (util_strcasecmp(line, "WiC64-Auth-User") == 0) {
+        long long user;
+        errno = 0;
+        user = strtoll(value, &end, 10);
+        auth_has_pending_user = *value != '\0' && *end == '\0' && errno == 0 &&
+                                user >= INT32_MIN && user <= INT32_MAX;
+        auth_pending_user = (int32_t)user;
+    } else {
+        return len;
+    }
+
+    if (!auth_has_pending_key || !auth_has_pending_user) {
+        return len;
+    }
+    auth_has_pending_key = 0;
+    auth_has_pending_user = 0;
+
+    /* the host of the response carrying the headers, which may differ from
+       the requested URL after a redirect */
+    if (curl_easy_getinfo((CURL *)userdata, CURLINFO_EFFECTIVE_URL, &url) != CURLE_OK ||
+        url == NULL || !auth_host_from_url(url, host)) {
+        wic64_log(LOG_COL_LRED, "Ignoring auth key: could not determine host");
+        return len;
+    }
+    https = util_strncasecmp(url, "https://", 8) == 0;
+
+    resources_get_string("WIC64AuthHost", &pinned);
+    if (pinned != NULL && *pinned != '\0') {
+        if (strcmp(pinned, host) != 0) {
+            wic64_log(LOG_COL_LRED, "Ignoring auth key from %s, pinned to %s", host, pinned);
+            return len;
+        }
+        if (!https && !auth_is_local_address(host)) {
+            wic64_log(LOG_COL_LRED, "Ignoring auth key from %s via plain HTTP", host);
+            return len;
+        }
+    }
+
+    resources_set_string("WIC64AuthKey", auth_pending_key);
+    resources_set_int("WIC64AuthUser", (int)auth_pending_user);
+    resources_set_string("WIC64AuthHost", host);
+    util_string_set(&auth_pending_key, "");
+    log_message(wic64_loghandle, "WiC64: stored auth key for user %d, pinned to %s"
+                " (save settings to keep it)", (int)auth_pending_user, host);
+    return len;
+}
+
+static void auth_attach_header_cb(CURL *handle)
+{
+    auth_has_pending_key = 0;
+    auth_has_pending_user = 0;
+    curl_easy_setopt(handle, CURLOPT_HEADERFUNCTION, auth_header_cb);
+    curl_easy_setopt(handle, CURLOPT_HEADERDATA, handle);
+}
 
 /* ------------------------------------------------------------------------- */
 static int userport_wic64_enable(int value)
@@ -708,6 +1139,24 @@ static int wic64_set_sectoken(const char *val, void *v)
     return 0;
 }
 
+static int wic64_set_authkey(const char *val, void *v)
+{
+    util_string_set((char **)&wic64_auth_key, val);
+    return 0;
+}
+
+static int wic64_set_authhost(const char *val, void *v)
+{
+    util_string_set((char **)&wic64_auth_host, val);
+    return 0;
+}
+
+static int wic64_set_authuser(int val, void *param)
+{
+    wic64_auth_user = val;
+    return 0;
+}
+
 static int wic64_set_timezone(int val, void *param)
 {
     current_tz = val;
@@ -810,6 +1259,9 @@ void userport_wic64_resources_shutdown(void)
     lib_free(wic64_mac_address);
     lib_free(wic64_internal_ip);
     lib_free(wic64_sec_token);
+    lib_free(wic64_auth_key);
+    lib_free(wic64_auth_host);
+    lib_free(auth_pending_key);
     if (httpbuffer) {
         lib_free(httpbuffer);
     }
@@ -856,6 +1308,11 @@ void userport_wic64_factory_reset(void)
     resources_set_int("WIC64Timezone", tz);
     resources_set_string("WIC64DefaultServer", defserver);
     resources_set_int("WIC64RemoteTimeout", WIC64_DEFAULT_REMOTE_TIMEOUT);
+
+    /* like the firmware, a factory reset always clears auth key, user and pin */
+    resources_set_string("WIC64AuthKey", "");
+    resources_set_int("WIC64AuthUser", 0);
+    resources_set_string("WIC64AuthHost", "");
 
     resources_get_int("WIC64Resetuser", &reset_user);
     if (reset_user) {
@@ -912,6 +1369,7 @@ static void prep_wic64_str(void)
     cmd2string[WIC64_CMD_SET_TRANSFER_TIMEOUT] = "WIC64_CMD_SET_TIMEOUT";
     cmd2string[WIC64_CMD_SET_REMOTE_TIMEOUT] = "WIC64_CMD_SET_REMOTE_TIMEOUT";
     cmd2string[WIC64_CMD_IS_HARDWARE] = "WIC64_CMD_IS_HARDWARE";
+    cmd2string[WIC64_CMD_GET_AUTH] = "WIC64_CMD_GET_AUTH";
     cmd2string[WIC64_CMD_ECHO] = "WIC64_CMD_ECHO";
     cmd2string[WIC64_CMD_FORCE_TIMEOUT]= "WIC64_CMD_FORCE_TIMEOUT";
     cmd2string[WIC64_CMD_FORCE_ERROR] = "WIC64_CMD_FORCE_ERROR";
@@ -962,6 +1420,7 @@ static void add_transfer(CURLM *cmulti, char *url)
         curl_easy_setopt(eh, CURLOPT_VERBOSE, 0L);
     }
     curl_easy_setopt(eh, CURLOPT_WRITEFUNCTION, write_cb);
+    auth_attach_header_cb(eh);
     curl_easy_setopt(eh, CURLOPT_URL, url);
     curl_easy_setopt(eh, CURLOPT_PRIVATE, url);
     curl_easy_setopt(eh, CURLOPT_FOLLOWLOCATION, 1L);
@@ -1605,6 +2064,33 @@ static int http_expand_url(char *final_url)
         *p = '\0';
         p--;
     }
+
+    /* must come last, the host is only final after the replacements above */
+    if (strstr(final_url, "%auth") != NULL) {
+        char host[AUTH_MAX_HOST_LENGTH + 1];
+        char assertion[AUTH_ASSERTION_LENGTH + 1];
+        const char *error;
+
+        if (!auth_host_from_url(final_url, host)) {
+            send_reply_revised(CLIENT_ERROR, "Malformed URL", NULL, 0, "!0");
+            return -1;
+        }
+        if (!auth_assertion(host, assertion, &error)) {
+            wic64_log(LOG_COL_LRED, "Can't create assertion: %s", error);
+            send_reply_revised(CLIENT_ERROR, error, NULL, 0, "!0");
+            return -1;
+        }
+        wic64_log(CONS_COL_NO, "Replacing \"%%auth\" with assertion for %s in URL", host);
+
+        while ((p = strstr(cur, "%auth")) != NULL) {
+            if (strlen(final_url) + AUTH_ASSERTION_LENGTH - 5 >= URL_MAXLEN) {
+                send_reply_revised(CLIENT_ERROR, "URL too long (max 2000 bytes)", NULL, 0, "!E");
+                return -1;
+            }
+            memmove(p + AUTH_ASSERTION_LENGTH, p + 5, strlen(p + 5) + 1);
+            memcpy(p, assertion, AUTH_ASSERTION_LENGTH);
+        }
+    }
     debug_log(CONS_COL_NO, 2, "%s: URL = '%s'", __FUNCTION__, final_url);
 
     if (strlen(final_url) > URL_MAXLEN) {
@@ -1749,6 +2235,7 @@ static void cmd_http_post(int cmd)
             return;
         }
         curl_easy_setopt(curl, CURLOPT_URL, post_url);
+        auth_attach_header_cb(curl);
         res = curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, post_write_func);
         if (res != CURLE_OK) {
             wic64_log(CONS_COL_NO, "perform failed: %s", curl_easy_strerror(res));
@@ -1930,9 +2417,32 @@ static void do_connect(uint8_t *buffer)
     res = curl_easy_perform(curl);
     wic64_log(CONS_COL_NO, "%s: curl_easy_perform: %s",__FUNCTION__, curl_easy_strerror(res));
     if (res != CURLE_OK) {
+        tcp_auth_host[0] = '\0';
         send_reply_revised(NETWORK_ERROR, "Could not open connection", NULL, 0, "!E");
     } else {
+        /* remember the host for WIC64_CMD_GET_AUTH */
+        if (!auth_host_from_url((const char *)buffer, tcp_auth_host)) {
+            tcp_auth_host[0] = '\0';
+        }
         send_reply_revised(SUCCESS, "Success", NULL, 0, "0");
+    }
+}
+
+/* assertion bound to the host of the open connection, the C64 program can
+   not choose the host */
+static void cmd_get_auth(void)
+{
+    char assertion[AUTH_ASSERTION_LENGTH + 1];
+    const char *error;
+
+    if (curl == NULL || tcp_auth_host[0] == '\0') {
+        send_reply_revised(NETWORK_ERROR, "No open connection", NULL, 0, "!E");
+    } else if (!auth_assertion(tcp_auth_host, assertion, &error)) {
+        wic64_log(LOG_COL_LRED, "Can't create assertion: %s", error);
+        send_reply_revised(CLIENT_ERROR, error, NULL, 0, "!0");
+    } else {
+        send_reply_revised(SUCCESS, "Success", (uint8_t *)assertion,
+                           AUTH_ASSERTION_LENGTH + 1, NULL);
     }
 }
 
@@ -2093,6 +2603,7 @@ static void cmd_tcp_write(void)
 
 static void cmd_tcp_close(void)
 {
+    tcp_auth_host[0] = '\0';
     if (curl) {
         /* connection closed */
         curl_easy_cleanup(curl);
@@ -2354,6 +2865,9 @@ static void do_command(void)
             wic64_log(CONS_COL_NO, "setting remote timeout to %ds", remote_to);
         }
         send_reply_revised(SUCCESS, "Success", NULL, 0, NULL);
+        break;
+    case WIC64_CMD_GET_AUTH:
+        cmd_get_auth();
         break;
     case WIC64_CMD_IS_HARDWARE:
         /* send_reply_revised(INTERNAL_ERROR, "WiC64 is emulated", NULL, 0, NULL); */
@@ -2680,6 +3194,7 @@ static void userport_wic64_reset(void)
     wic64_inputmode = 1;
     memset(sec_token, 0, 32);
     sec_init = 0;
+    tcp_auth_host[0] = '\0';
 
     if (http_get_alarm) {
         alarm_unset(http_get_alarm);

@@ -1,0 +1,162 @@
+name: WiC64 auth build
+# Internal test build of VICE with WiC64 %auth and command 0x33
+on:
+  push:
+    branches:
+    - wic64-auth
+  workflow_dispatch:
+concurrency:
+  group: WiC64 auth build
+  cancel-in-progress: true
+
+env:
+  SVN_REVISION: '46552'
+
+jobs:
+  linux:
+    name: Linux GTK3
+    runs-on: ubuntu-24.04
+    steps:
+      - shell: bash
+        run: git config --global core.autocrlf input
+
+      - name: Checkout Source
+        uses: actions/checkout@v6
+
+      - name: Install Dependencies
+        shell: bash
+        run: |
+          sudo apt update
+          sudo apt install -y autoconf \
+                              automake \
+                              build-essential \
+                              byacc \
+                              dos2unix \
+                              flex \
+                              libasound-dev \
+                              libcurl4-openssl-dev \
+                              libevdev-dev \
+                              libflac-dev \
+                              libgif-dev \
+                              libglew-dev \
+                              libgtk-3-dev \
+                              libmp3lame-dev \
+                              libmpg123-dev \
+                              libpcap-dev \
+                              libpng-dev \
+                              libpulse-dev \
+                              libvorbis-dev \
+                              portaudio19-dev \
+                              texinfo \
+                              xa65
+
+      - name: Build
+        shell: bash
+        run: |
+          cd vice
+          ./src/buildtools/genvicedate_h.sh
+          ./autogen.sh
+          ./configure --enable-option-checking=fatal \
+                      --prefix=/opt/vice-wic64auth \
+                      --enable-gtk3ui \
+                      --disable-arch \
+                      --disable-html-docs \
+                      --disable-pdf-docs \
+                      --enable-cpuhistory \
+                      --enable-ethernet \
+                      --enable-midi \
+                      --with-alsa \
+                      --with-pulse \
+                      --with-flac \
+                      --with-gif \
+                      --with-lame \
+                      --with-libcurl \
+                      --with-mpg123 \
+                      --with-png \
+                      --with-portaudio \
+                      --with-vorbis \
+                      SVN_REVISION_OVERRIDE=$SVN_REVISION
+          make -j $(nproc) -s --no-print-directory
+          make DESTDIR=$GITHUB_WORKSPACE/dist install-strip
+          cd $GITHUB_WORKSPACE/dist
+          tar czf $GITHUB_WORKSPACE/vice-wic64auth-linux-x86_64.tar.gz opt
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: vice-wic64auth-linux-x86_64
+          path: vice-wic64auth-linux-x86_64.tar.gz
+
+  windows:
+    name: Windows GTK3
+    runs-on: windows-latest
+    steps:
+      - run: git config --global core.autocrlf input
+        shell: bash
+
+      - name: Checkout Source
+        uses: actions/checkout@v6
+
+      - name: Install Dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            autotools
+            base-devel
+            git
+            flex
+            bison
+            dos2unix
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-docbook-xml
+            mingw-w64-ucrt-x86_64-docbook-xsl
+            mingw-w64-ucrt-x86_64-flac
+            mingw-w64-ucrt-x86_64-giflib
+            mingw-w64-ucrt-x86_64-glew
+            mingw-w64-ucrt-x86_64-gtk3
+            mingw-w64-ucrt-x86_64-icoutils
+            mingw-w64-ucrt-x86_64-lame
+            mingw-w64-ucrt-x86_64-libpcap
+            mingw-w64-ucrt-x86_64-libusb
+            mingw-w64-ucrt-x86_64-libvorbis
+            mingw-w64-ucrt-x86_64-mpg123
+            mingw-w64-ucrt-x86_64-ntldd
+            mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-portaudio
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-xa65
+            mingw-w64-ucrt-x86_64-iconv
+            p7zip
+            subversion
+            unzip
+            xmlto
+            zip
+
+      - name: Build and install libieee1284
+        shell: msys2 {0}
+        run: |
+          OLDDIR=$(pwd)
+          mkdir ~/work/
+          cd ~/work
+          git clone https://github.com/twaugh/libieee1284
+          cd libieee1284
+          export XML_CATALOG_FILES="/ucrt64/etc/xml/catalog"
+          ./bootstrap
+          ./configure --without-python
+          make CFLAGS="-Wno-incompatible-pointer-types"
+          make install
+          cd "$OLDDIR"
+
+      - name: Build
+        shell: msys2 {0}
+        run: |
+          MINGW_INSTALLS=UCRT64 ./vice/build/github-actions/build-msys2.sh GTK3 "r$SVN_REVISION"
+          mv vice/*.zip vice-wic64auth-windows-x86_64.zip
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: vice-wic64auth-windows-x86_64
+          path: vice-wic64auth-windows-x86_64.zip
