@@ -57,7 +57,7 @@ jobs:
           ./src/buildtools/genvicedate_h.sh
           ./autogen.sh
           ./configure --enable-option-checking=fatal \
-                      --prefix=/opt/vice-wic64auth \
+                      --prefix=/usr \
                       --enable-gtk3ui \
                       --disable-arch \
                       --disable-html-docs \
@@ -77,15 +77,53 @@ jobs:
                       --with-vorbis \
                       SVN_REVISION_OVERRIDE=$SVN_REVISION
           make -j $(nproc) -s --no-print-directory
-          make DESTDIR=$GITHUB_WORKSPACE/dist install-strip
-          cd $GITHUB_WORKSPACE/dist
-          tar czf $GITHUB_WORKSPACE/vice-wic64auth-linux-x86_64.tar.gz opt
+          make DESTDIR=$GITHUB_WORKSPACE/AppDir install-strip
+
+      # Runs from any directory: the launchers point VICE_DATADIR at the
+      # bundled data, the libraries come from the system
+      - name: Make Portable Tarball
+        shell: bash
+        run: |
+          DIR=vice-wic64auth-linux-x86_64
+          mkdir -p $DIR
+          cp -R AppDir/usr/bin AppDir/usr/share $DIR/
+          cat > $DIR/vice-launcher <<'LAUNCHER'
+          #!/bin/sh
+          HERE=$(dirname "$(readlink -f "$0")")
+          export VICE_DATADIR="$HERE/share/vice"
+          exec "$HERE/bin/$(basename "$0")" "$@"
+          LAUNCHER
+          chmod +x $DIR/vice-launcher
+          for emu in $(ls $DIR/bin | grep -E '^(x|vsid$)'); do
+            ln -s vice-launcher $DIR/$emu
+          done
+          tar czf $DIR.tar.gz $DIR
+
+      # Single file with GTK and all libraries bundled, starts x64sc
+      - name: Make AppImage
+        shell: bash
+        run: |
+          sudo apt install -y libfuse2 librsvg2-dev file
+          mkdir -p AppDir/apprun-hooks
+          echo 'export VICE_DATADIR="$APPDIR/usr/share/vice"' > AppDir/apprun-hooks/vice-datadir.sh
+          cp vice/data/common/x64sc.desktop .
+          cp vice/data/common/vice-x64_256.png vice-x64.png
+          wget -q https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          wget -q https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
+          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
+          export DEPLOY_GTK_VERSION=3 APPIMAGE_EXTRACT_AND_RUN=1
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir --plugin gtk \
+              -e AppDir/usr/bin/x64sc -d x64sc.desktop -i vice-x64.png \
+              --output appimage
+          mv VICE*.AppImage vice-wic64auth-x64sc-x86_64.AppImage
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v6
         with:
           name: vice-wic64auth-linux-x86_64
-          path: vice-wic64auth-linux-x86_64.tar.gz
+          path: |
+            vice-wic64auth-linux-x86_64.tar.gz
+            vice-wic64auth-x64sc-x86_64.AppImage
 
   windows:
     name: Windows GTK3
@@ -160,3 +198,34 @@ jobs:
         with:
           name: vice-wic64auth-windows-x86_64
           path: vice-wic64auth-windows-x86_64.zip
+
+  # Rolling prerelease with stable download links, no GitHub login needed
+  release:
+    name: Publish Release
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: wic64-auth-latest
+    steps:
+      - name: Download Artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        shell: bash
+        run: |
+          gh release delete "$TAG" --cleanup-tag --yes || true
+          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+              --title "VICE with WiC64 %auth (internal test build)" \
+              --notes "VICE trunk r$SVN_REVISION with WiC64 %auth and command 0x33, built from $GITHUB_SHA.
+
+          - Windows: unzip, run x64sc.exe in the bin folder
+          - Linux AppImage: chmod +x, run (starts x64sc)
+          - Linux tarball: unpack anywhere, run ./x64sc (or ./x64, ./x128, ...) in the top folder; needs GTK3, curl, GLEW, PulseAudio from the system" \
+              dist/*
