@@ -199,7 +199,8 @@ jobs:
           name: vice-wic64auth-windows-x86_64
           path: vice-wic64auth-windows-x86_64.zip
 
-  # Rolling prerelease with stable download links, no GitHub login needed
+  # Rolling release, marked as latest, so the files have stable links:
+  # https://github.com/<repo>/releases/latest/download/<file>
   release:
     name: Publish Release
     needs: [linux, windows]
@@ -221,7 +222,7 @@ jobs:
         shell: bash
         run: |
           gh release delete "$TAG" --cleanup-tag --yes || true
-          gh release create "$TAG" --prerelease --target "$GITHUB_SHA" \
+          gh release create "$TAG" --latest --target "$GITHUB_SHA" \
               --title "VICE with WiC64 %auth (internal test build)" \
               --notes "VICE trunk r$SVN_REVISION with WiC64 %auth and command 0x33, built from $GITHUB_SHA.
 
